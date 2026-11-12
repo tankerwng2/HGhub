@@ -31,3 +31,6 @@ docs/API.md
 
 # Agent instructions (local)
 AGENTS.md
+
+# wf 本地判据产物（verdicts 逐闸红绿灯，不入库）
+.wf/
