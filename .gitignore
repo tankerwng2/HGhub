@@ -6,7 +6,9 @@ node_modules/
 dist/
 dist-ssr/
 test-results/
+/output/playwright/
 src-tauri/target/
+src-tauri/crates/*/target/
 src-tauri/gen/
 *.local
 
@@ -22,6 +24,11 @@ Thumbs.db
 *.keystore
 *.jks
 *.p12
+*.pfx
+*.key
+*.p8
+*.mobileprovision
+*.provisionprofile
 *.pem
 .env
 .env.*
@@ -29,8 +36,16 @@ Thumbs.db
 # API
 docs/API.md
 
-# Agent instructions (local)
-AGENTS.md
 
-# wf 本地判据产物（verdicts 逐闸红绿灯，不入库）
-.wf/
+# Private development baseline; never bundled or published with the client.
+/local-plugins/
+/dist-docs/
+/.playwright-cli/
+
+# Local handoff notes and audit evidence; not public project documentation.
+/handoff.md
+/todo.md
+/docs/handoff.md
+/docs/todo.md
+/docs/plugin-protocol/HANDOFF.md
+/rules/
