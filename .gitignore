@@ -49,3 +49,9 @@ docs/API.md
 /docs/todo.md
 /docs/plugin-protocol/HANDOFF.md
 /rules/
+
+# wf 本机门控流水（红绿灯状态文件，不进版本库）
+.wf/verdicts.jsonl
+.wf/verdicts.jsonl.lock
+.wf/health.json
+.wf/health-baseline.json

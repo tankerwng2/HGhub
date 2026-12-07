@@ -1,0 +1,53 @@
+{
+  "README.md": {
+    "HTTP": 1,
+    "SDK": 1,
+    "上下文": 1,
+    "归档": 2,
+    "白名单": 1
+  },
+  "docs/ARCHITECTURE.md": {
+    "常驻": 1,
+    "白名单": 2,
+    "配额": 1
+  },
+  "docs/playback-diagnostics.md": {
+    "API": 5,
+    "HTTP": 4,
+    "JSON": 1,
+    "回退": 2,
+    "注入": 2,
+    "端口": 1
+  },
+  "docs/review-followup.md": {
+    "HTTP": 3,
+    "TTL": 1,
+    "URL": 5,
+    "token": 2,
+    "回退": 2,
+    "幂等": 1,
+    "注册": 1,
+    "白名单": 1,
+    "端口": 1,
+    "门禁": 1
+  },
+  "docs/security.md": {
+    "API": 1,
+    "HTTP": 5,
+    "JSON": 1,
+    "URL": 8,
+    "token": 2,
+    "回退": 3,
+    "幂等": 1,
+    "截断": 1,
+    "注册": 1,
+    "端口": 3
+  },
+  "rules/README.md": {
+    "API": 3,
+    "HTTP": 3,
+    "JSON": 1,
+    "URL": 1,
+    "白名单": 1
+  }
+}
