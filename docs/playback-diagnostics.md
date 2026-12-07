@@ -18,7 +18,7 @@ macOS 文件位于 `~/Library/Application Support/com.hghub.huangguo/`：
 
 ## 如何读记录
 
-每行包含 UTC `ts`、进程 `pid`、递增 `seq`、当时生效的安全模式 `strict`、`event` 与 `data`。前端记录还包含采集时刻 `data.at`、单调时钟 `mono_ms`、页面会话 `session`、播放器 `player`、页面来源、视频/集数及激活状态。前端约每 250ms 批量写入，分析事件先后顺序使用 `data.at/mono_ms`，不只看落盘时间。
+每行包含 UTC `ts`、进程 `pid`、递增 `seq`、当时生效的安全模式 `strict`、`event` 与 `data`。前端记录还包含采集时刻 `data.at`、单调时钟 `mono_ms`、页面会话 `session`、播放器 `player`、页面来源、视频/集数及激活状态。前端约每 250ms 批量写入，分析事件先后顺序使用 `data.at/mono_ms`，不只看写入磁盘时间。
 
 `debug.log` 新写入的所有记录也使用 RFC 3339 UTC（`Z` 结尾），格式为 `[2026-11-08T14:30:00.123Z] [pid=12345] [api] ...`。时间由后端统一在写入时生成，覆盖 API 错误、运行异常、未处理的 Promise 拒绝、网络自检和播放自检；多行正文/堆栈的每一行带同一个时间和进程编号，同一条记录的各行连续写入。`playback.log` 的后端 `ts` 与前端 `data.at` 同样都是 RFC 3339 UTC，精度可能不同；`mono_ms`、`elapsed_ms` 等为相对耗时，继续保留毫秒数值。已有无时间戳的历史记录保留原样，无法补出真实发生时间。
 
@@ -80,7 +80,7 @@ pnpm test:playback
 每次运行保存到新的 `test-results/playback/<UTC时间>/` 目录，包含：
 
 - `report.json`：平台、浏览器版本、每个检查的结果、点击耗时、拖动请求数及失败原因。
-- 各场景的 `playback.jsonl`：边操作边落盘的播放器诊断日志，采集不依赖手动复制或测试成功结束。
+- 各场景的 `playback.jsonl`：边操作边写入磁盘的播放器诊断日志，采集不依赖手动复制或测试成功结束。
 - `network.jsonl`、`console.jsonl`：浏览器请求状态、控制台和脚本错误。
 - `final.png`、`trace.zip`：结束/失败时的截图，以及可回放的操作追踪。
 - `media-server.jsonl`：本地分片服务器的耗时、字节数与取消情况。
