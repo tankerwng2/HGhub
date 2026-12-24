@@ -5,14 +5,14 @@ import { AppProvider } from "../src/store";
 import { api } from "../src/api";
 import "../src/index.css";
 import { flushPlaybackLog, initPlaybackLog, playbackLogApi, setPlaybackLog } from "../src/playbackDiagnostics";
-import Settings from "../src/pages/Settings";
 import Player from "../src/components/Player";
 import Hls from "hls.js";
+import type { PreparedMedia } from "../src/plugins/client";
 
 // 仅将自定义媒体协议映射到本地测试服务器；播放器、HLS 和鼠标事件均使用真实实现。
 const proxy = new URLSearchParams(location.search).get("proxy") || "http://127.0.0.1:17779";
 const open = XMLHttpRequest.prototype.open;
-XMLHttpRequest.prototype.open = function (this: XMLHttpRequest, method: string, target: string | URL, async: boolean = true, user?: string | null, credential?: string | null) {
+XMLHttpRequest.prototype.open = function(this: XMLHttpRequest, method: string, target: string | URL, async: boolean = true, user?: string | null, credential?: string | null) {
   const url = new URL(String(target), location.href);
   if (url.hostname === "hg.localhost" || (url.hostname === "localhost" && url.protocol === "hg:")) {
     target = `${proxy}${url.pathname}${url.search}`;
@@ -22,7 +22,7 @@ XMLHttpRequest.prototype.open = function (this: XMLHttpRequest, method: string, 
 
 const fixture = {
   seeks: [] as number[], errors: [] as string[],
-  setActive: (_active: boolean) => {},
+  setActive: (_active: boolean) => { },
   logs: [] as { event: string; data: Record<string, unknown> }[],
   setLogging: setPlaybackLog,
   flushLogs: flushPlaybackLog,
@@ -32,13 +32,24 @@ const fixture = {
   engineState: () => ({ loading: testHls?.loadingEnabled, buffering: testHls?.bufferingEnabled, levels: testHls?.levels.length }),
 };
 let testHls: Hls | undefined;
+
+// 播放夹具：地址指向本地测试服务器上的 HLS 列表，拖动与缓冲走真实实现。
+const seekMedia: PreparedMedia = {
+  version: 1,
+  sessionId: "seek-fixture",
+  url: "https://hg.localhost/list.m3u8",
+  format: "hls",
+  providerId: "fixture",
+  playback: { durationSec: 600 },
+  choices: { source: { pluginId: "fixture", servers: [], streamIndex: 0, streams: [] } },
+};
 const diagnosticTest = new URLSearchParams(location.search).has("diagnostics");
 const legacyTest = new URLSearchParams(location.search).has("legacy");
 const initiallyInactive = new URLSearchParams(location.search).has("inactive");
 if (diagnosticTest) {
   // Test-only handle: exercise the real engine's public API without rewriting production modules.
   const attach = Hls.prototype.attachMedia;
-  Hls.prototype.attachMedia = function (...args) { testHls = this; return attach.apply(this, args); };
+  Hls.prototype.attachMedia = function(...args) { testHls = this; return attach.apply(this, args); };
   let enabled = false;
   playbackLogApi.status = async () => ({ enabled, path: "playback.log", error: null });
   playbackLogApi.set = async (on) => {
@@ -71,18 +82,18 @@ api.video = async () => ({
 });
 function Fixture() {
   const [active, setActive] = useState(!initiallyInactive);
-  const [settings, setSettings] = useState(false);
   fixture.setActive = setActive;
   return <AppProvider>
-    <div style={{ position: "relative", width: 900, height: 540 }}>
-      {legacyTest
-        ? <Player src="https://media.fixture.invalid/list.m3u8" autoPlay active={active} className="w-full h-full" diagnosticContext={{ video_id: 991, active }} />
-        : <Feed videoIds={[991]} mode="home" active={active} bottomInset={0} />}
-    </div>
-    <button onClick={() => setActive((v) => !v)}>切换播放页激活状态</button>
-    {diagnosticTest && <button onClick={() => setSettings(v => !v)}>诊断设置</button>}
-    {settings && <div style={{ position: "relative", width: 900, height: 700 }}><Settings onBack={() => setSettings(false)} wide /></div>}
-  </AppProvider>;
+    <div style={ { position: "relative", width: 900, height: 540 } }>
+      {
+        legacyTest
+          ?<Player src = "https://media.fixture.invalid/list.m3u8" autoPlay active = { active } className = "w-full h-full" diagnosticContext = {{ video_id: 991, active }
+      } />
+        : <Feed media={ seekMedia } position = { 0 } mode = "full" active = { active } onPosition = { () => { }
+} onFailure = { () => { } } />}
+</div>
+  < button onClick = {() => setActive((v) => !v)}> 切换播放页激活状态 </button>
+    </AppProvider>;
 }
 createRoot(document.querySelector("#root")!).render(<Fixture />);
 
