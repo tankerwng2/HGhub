@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { setMobileOrientation } from "../orientation";
-import { isMobile } from "../environment";
+import { isMobile, platform } from "../environment";
 import { fmtTime } from "../format";
 import { useStore } from "../store";
 import { PlaybackWindowActions } from "./DesktopChrome";
@@ -16,8 +16,12 @@ import { IMore, IHeart, IHeartF, IPip, IBack, IBoltF, IChevR, IChevronDown, IChe
 
 export type PlayerPanel = "detail" | "episodes" | "comments" | "playback";
 type SurfacePanel = PlayerPanel | "more";
+
+// 画面上横滑拖动进度时，整屏宽度对应的跳转秒数（越大越灵敏）。
+const SEEK_SPAN_SECONDS = 20;
 export interface FeedPresentation {
   playIntent?: number; mode?: "preview" | "full"; onOpenDetail?: () => void;
+  previewBadge?: ReactNode;
   title?: string; author?: string; description?: string; score?: number; poster?: string;
   episodeLabel?: string; qualityLabel?: string; episodeCount?: number; favorite?: boolean; onFavorite?: () => void;
   panels?: Partial<Record<PlayerPanel, ReactNode>>; social?: ReactNode;
@@ -35,7 +39,7 @@ export interface FeedProps extends FeedPresentation {
 /** Restored from 5f88442 Feed: shared desktop chrome and mobile gestures.
  * Plugin adapters own metadata, sessions and persistence; this component owns presentation. */
 export default function Feed({media, position, active=true, preparing=false, error="", onRetry, onPosition, onFailure, onPlaying, onStopped, onEnded, onBuffer, onWaiting,
- title="", author="", description="", score, poster:posterUrl, episodeLabel="", qualityLabel, episodeCount=0, favorite=false, onFavorite,
+ previewBadge, title="", author="", description="", score, poster:posterUrl, episodeLabel="", qualityLabel, episodeCount=0, favorite=false, onFavorite,
  playIntent=0, mode="full", onOpenDetail, panels={}, social, onPanelChange, onBack, onNext, onPrevious, onNextEpisode, onPreviousEpisode, queueIndex=0, total=1, previousPreview, nextPreview}: FeedProps) {
   const store=useStore(), {muted,setMuted,volume,setVolume}=store;
   const activeRef = useRef(active); activeRef.current = active;
@@ -48,9 +52,9 @@ export default function Feed({media, position, active=true, preparing=false, err
   useEffect(()=>{if(!hint)return;const t=window.setTimeout(()=>setHint(""),2200);return()=>window.clearTimeout(t);},[hint]);
   const [subtitle,setSubtitle]=useState(-1);
   useEffect(()=>setSubtitle(media?.playback.subtitles?.filter(t=>t.format==="vtt").findIndex(t=>t.default)??-1),[playKey]);
-  const [time, setTime] = useState(0);
+  const [playbackTime, setTime] = useState(0);
   const [duration, setDuration] = useState(0);
-  const [vsize, setVsize] = useState({ w: 0, h: 0 });
+  const [vsize, setVsize] = useState<{ key: string; w: number; h: number }>();
   const [buffered, setBuffered] = useState(0);
   const [playback, setPlayback] = useState<{ key: string; phase: 'loading' | 'playing' | 'paused' }>({ key: playKey, phase: 'loading' });
   const phase = preparing || playback.key !== playKey ? 'loading' : playback.phase;
@@ -74,7 +78,6 @@ export default function Feed({media, position, active=true, preparing=false, err
   const setTheater = store.setTheater;
   const fs = store.fs;
   const setFs = store.setFs;
-  const clean = store.clean;
   const setClean = store.setClean;
 
   /* 追踪手机视口是否已处于物理/系统横屏状态（window.innerWidth > window.innerHeight） */
@@ -91,22 +94,32 @@ export default function Feed({media, position, active=true, preparing=false, err
     }
   };
 
-  /* 桌面：鼠标闲置 2.8s 自动隐藏播放器 UI（沉浸） */
+  /* 自动隐藏只影响当前播放器，手动清屏仍由 store.clean 控制。 */
   const [idle, setIdle] = useState(false);
   const idleTimer = useRef<number | undefined>(undefined);
+  const atEnd = duration > 0 && playbackTime >= duration;
+  const autoHideMobile = !isDesktop && !preview && active && fs && vpLandscape
+    && phase === "playing" && !atEnd && !err && !panel && !controlsLocked && !store.clean;
+  const mobileIdle = autoHideMobile && idle;
+  const clean = store.clean || mobileIdle;
+  const stopIdleTimer = useCallback(() => window.clearTimeout(idleTimer.current), []);
   const wake = useCallback(() => {
     setIdle(false);
-    window.clearTimeout(idleTimer.current);
-    idleTimer.current = window.setTimeout(() => setIdle(true), 2800);
-  }, []);
+    stopIdleTimer();
+    if (!isDesktop && !autoHideMobile) return;
+    idleTimer.current = window.setTimeout(() => {
+      if (autoHideMobile && CSS.supports("selector(:focus-visible)") && boxRef.current?.querySelector(":focus-visible")) return;
+      setIdle(true);
+    }, 2800);
+  }, [isDesktop, autoHideMobile, stopIdleTimer]);
   useEffect(() => {
-    if (!isDesktop) return undefined;
     wake();
-    return () => window.clearTimeout(idleTimer.current);
-  }, [isDesktop, wake]);
+    return stopIdleTimer;
+  }, [wake, stopIdleTimer]);
   useEffect(() => {
-    if (paused) { setIdle(false); window.clearTimeout(idleTimer.current); }
-  }, [paused]);
+    if (paused) { setIdle(false); stopIdleTimer(); }
+  }, [paused, stopIdleTimer]);
+  const restartMobileTimer = autoHideMobile && !idle ? wake : undefined;
   const [fullscreen, setFullscreen] = useState(false);
 
   /* —— 移动端手势 & 竖屏横片缩放 —— */
@@ -115,10 +128,13 @@ export default function Feed({media, position, active=true, preparing=false, err
   const [lockArmed, setLockArmed] = useState(false);
   const holdRef = useRef(false);
   const lockArmedRef = useRef(false);
-  const [scrub, setScrub] = useState<{ pct: number; target: number } | null>(null);
   const scrubTarget = useRef<number | null>(null);
-  /* 竖屏下横屏视频适应模式 + 双指无级缩放/平移 */
-  const [portraitFit, setPortraitFit] = useState<"contain" | "cover">("contain");
+  /** 画面横滑时的高亮时间显示（松手即清）。 */
+  const [scrub, setScrub] = useState<{ pct: number; target: number } | null>(null);
+  const time = scrub?.target ?? playbackTime;
+  /* 移动端画面适应模式与双指缩放 */
+  const [landscapeCoverKey, setLandscapeCoverKey] = useState<string>();
+  const [portraitCoverKey, setPortraitCoverKey] = useState<string>();
   const [zoom, setZoom] = useState({ scale: 1, x: 0, y: 0, gesturing: false });
   const swipe = useVerticalSwipe(!isDesktop && active && !controlsLocked && !panel && zoom.scale <= 1.05, preview ? onPrevious : onPreviousEpisode, preview ? onNext : onNextEpisode);
   const pinchRef = useRef<{
@@ -136,8 +152,9 @@ export default function Feed({media, position, active=true, preparing=false, err
   const effRate = holdSpeed || speedLock ? 2 : rate;
   /* 进度条显示百分比（拖动时用拖动值） */
   const barProgress = barPct ?? (duration ? time / duration : 0);
-  /* 是否为横屏视频（16:9 等宽大于高） */
-  const isLandscapeVideo = vsize.w > vsize.h && vsize.h > 0;
+  const hasVideoSize = vsize?.key === playKey && vsize.h > 0;
+  const isLandscapeVideo = hasVideoSize && vsize.w > vsize.h;
+  const isPortraitVideo = hasVideoSize && vsize.w < vsize.h;
 
   /* 借鉴 stclock1988/hghub-ios (PlayerView.swift keepPlayingThroughTransition)：
      iOS 在横竖屏几何旋转或全屏视图层级切换期间，系统底层 AVPlayer / WebKit 视频层可能被短暂挂起暂停。
@@ -198,7 +215,7 @@ export default function Feed({media, position, active=true, preparing=false, err
     setFs(false);
   }, [setClean, setFs, keepPlayingThroughTransition]);
 
-  /* Keep Activity orientation and immersive system bars in step with playback. */
+  /* 横屏视频全屏时请求旋转。 */
   useEffect(() => {
     if (isDesktop || preview || !active || !fs || !isLandscapeVideo) return;
     let live = true;
@@ -206,9 +223,8 @@ export default function Feed({media, position, active=true, preparing=false, err
     return () => { live = false; void setMobileOrientation(false).catch(() => {}); };
   }, [isDesktop, preview, active, fs, isLandscapeVideo]);
 
-
   const go=(delta:number)=>{ if(!active || controlsLocked || panel) return; if(preview) delta>0 ? onNext?.() : onPrevious?.(); else delta>0 ? onNextEpisode?.() : onPreviousEpisode?.(); };
-  const onTimeTick=(t:number)=>{ if(!barScrub.current && gesture.current?.mode!=="scrub")setTime(t); onPosition(t,videoRef.current?.el()?.duration); };
+  const onTimeTick=(t:number)=>{ if(!barScrub.current)setTime(t); onPosition(t,videoRef.current?.el()?.duration); };
   const onDurationTick=(d:number)=>setDuration(d);
   useEffect(()=>{setTime(position);setDuration(0);setErr("");setZoom({scale:1,x:0,y:0,gesturing:false});},[playKey]);
   useEffect(()=>()=>{clearTapTimer();if(activeRef.current){store.setClean(false);store.setFs(false);}},[]);
@@ -219,6 +235,7 @@ export default function Feed({media, position, active=true, preparing=false, err
   useEffect(()=>{
     if(!active || controlsLocked)return;
     const key=(e:KeyboardEvent)=>{
+      if(e.altKey || e.ctrlKey || e.metaKey)return;
       if(e.defaultPrevented || document.querySelector("dialog[open]") || (e.target as HTMLElement).closest("input,textarea,select,button,[contenteditable=true]"))return;
       if(panel){if(e.key==="Escape"){e.preventDefault();setPanel(null);}return;}
       switch(e.key.toLowerCase()){
@@ -231,7 +248,7 @@ export default function Feed({media, position, active=true, preparing=false, err
       }
       wake();
     };window.addEventListener("keydown",key);return()=>window.removeEventListener("keydown",key);
-  },[active,controlsLocked,panel,time,onNext,onPrevious,fs,preview,onNextEpisode,onPreviousEpisode]);
+  },[active,controlsLocked,panel,time,onNext,onPrevious,fs,preview,onNextEpisode,onPreviousEpisode,wake]);
   const showDetails = () => { if (!isDesktop && fs) { setPanel('detail'); return; } setPanel(null); if (onOpenDetail) onOpenDetail(); else setPanel("detail"); };
   const panelContent=panel && <><header className="legacy-panel-heading"><h2>{{detail:"作品详情",episodes:"选集",comments:"评论",playback:"画质与线路",more:"更多播放选项"}[panel]}</h2><button aria-label="关闭面板" onClick={()=>setPanel(null)}><IClose size={18}/></button></header><div className="legacy-panel-body">
     {panel === "more" ? <div className="hg-more-menu">
@@ -263,8 +280,9 @@ export default function Feed({media, position, active=true, preparing=false, err
     }
     lockArmedRef.current = false;
     setLockArmed(false);
-    setScrub(null);
     scrubTarget.current = null;
+    setBarPct(null);
+    setScrub(null);
   };
 
   const onTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
@@ -389,8 +407,12 @@ export default function Feed({media, position, active=true, preparing=false, err
     if (g.mode === "scrub") {
       const total = duration || 0;
       if (!total) return;
-      const target = Math.max(0, Math.min(total - 0.2, g.base + (dx / g.width) * total));
+      // 横滑手感：整屏宽度只对应 SEEK_SPAN_SECONDS 秒，而不是整部片长。
+      const span = Math.min(total, SEEK_SPAN_SECONDS);
+      const target = Math.max(0, Math.min(total - 0.2, g.base + (dx / g.width) * span));
       scrubTarget.current = target;
+      // 拖动时让底部进度条实时跟手，并显示放大的目标时间。
+      setBarPct(target / total);
       setScrub({ pct: (target / total) * 100, target });
     }
   };
@@ -415,8 +437,9 @@ export default function Feed({media, position, active=true, preparing=false, err
     }
     if (g.mode === "scrub") {
       const target = scrubTarget.current;
-      setScrub(null);
       scrubTarget.current = null;
+      setBarPct(null);
+      setScrub(null);
       if (!cancelled && target != null) {
         setErr("");
         setTime(target);
@@ -446,7 +469,8 @@ export default function Feed({media, position, active=true, preparing=false, err
         clearTapTimer();
         lastTapRef.current.timer = window.setTimeout(() => {
           lastTapRef.current.timer = null;
-          setClean((c) => !c);
+          if (mobileIdle) wake();
+          else setClean((c) => !c);
         }, 250) as unknown as number;
       }
     }
@@ -531,11 +555,28 @@ export default function Feed({media, position, active=true, preparing=false, err
     } catch { toast("画中画开启失败", "info"); }
   };
 
-  const effectiveFit: "contain" | "cover" = isDesktop
-    ? "contain"
-    : isLandscapeVideo
-      ? (fs || vpLandscape ? "contain" : portraitFit)
-      : (vpLandscape ? "contain" : "cover");
+  const canFitPortrait = !isDesktop && !preview && isPortraitVideo;
+  const canFitLandscape = !isDesktop && !preview && isLandscapeVideo;
+  const canToggleFit = canFitPortrait || canFitLandscape;
+  let effectiveFit: "contain" | "cover" = "contain";
+  if (!isDesktop) {
+    if (canFitPortrait) {
+      effectiveFit = portraitCoverKey === playKey ? "cover" : "contain";
+    } else if (isLandscapeVideo) {
+      // 与竖屏一致：适应方式按 playKey 记忆，换视频/换线路即回默认。
+      effectiveFit = landscapeCoverKey === playKey ? "cover" : "contain";
+    } else if (!vpLandscape && (preview || hasVideoSize)) {
+      effectiveFit = "cover";
+    }
+  }
+  const fitLabel = effectiveFit === "contain" ? "放大铺满" : "完整适应";
+  const toggleVideoFit = () => {
+    if (canFitPortrait) setPortraitCoverKey(effectiveFit === "contain" ? playKey : undefined);
+    else setLandscapeCoverKey(effectiveFit === "contain" ? playKey : undefined);
+  };
+  const zoomed = zoom.scale > 1.05;
+  const resetZoom = () => setZoom({ scale: 1, x: 0, y: 0, gesturing: false });
+  const resetZoomLabel = `还原缩放 (${zoom.scale.toFixed(1)}x)`;
 
   return (
     <div className="hg-swipe-viewport absolute inset-0 overflow-hidden bg-black">
@@ -546,6 +587,8 @@ export default function Feed({media, position, active=true, preparing=false, err
       style={{touchAction:!isDesktop&&!panel?'none':undefined,transform:swipe.offset ? 'translate3d(0,' + swipe.offset + 'px,0)' : undefined,transition:swipe.settling?'transform 220ms cubic-bezier(.2,.7,.2,1)':'none'}}
       className={`hg-player-ui mode-${mode} absolute inset-0 overflow-hidden bg-black player-root ${controlsLocked ? "is-locked" : ""} ${isDesktop ? "player-surface" : ""} ${theater ? "is-theater" : ""} ${!preview && isDesktop && idle && !paused && !panel ? "is-idle" : ""}`}
       onTouchStart={onTouchStart} onTouchMove={onTouchMove} onTouchEnd={onTouchEnd} onTouchCancel={onTouchEnd}
+      onPointerDownCapture={autoHideMobile ? stopIdleTimer : undefined}
+      onPointerUpCapture={restartMobileTimer} onPointerCancelCapture={restartMobileTimer} onBlurCapture={restartMobileTimer}
       onPointerDown={onDown} onPointerMove={e => { if (isDesktop) wake(); else onMove(e); }}
       onPointerUp={e=>onUp(e,false)} onPointerCancel={e=>onUp(e,true)} onLostPointerCapture={e=>onUp(e,true)}>
       <div className="absolute inset-0" inert={controlsLocked}>
@@ -592,7 +635,7 @@ export default function Feed({media, position, active=true, preparing=false, err
                       onClick={() => { if (isDesktop) videoRef.current?.toggle(); }}
                       onTime={onTimeTick}
                       onDuration={onDurationTick}
-                      onSize={(w, h) => setVsize({ w, h })}
+                      onSize={(w, h) => setVsize({ key: playKey, w, h })}
                       onPlaying={() => { setPhase('playing'); setErr(""); onPlaying?.(); }}
                       onPause={() => { setPhase('paused'); onStopped?.(); }}
                       onWaiting={() => { setPhase('loading'); onWaiting?.(); }}
@@ -602,14 +645,11 @@ export default function Feed({media, position, active=true, preparing=false, err
                     />
                   </div>
 
-                  {/* 横拖定位浮层 */}
+                  {/* 画面横滑定位：放大的目标时间 */}
                   {!isDesktop && scrub && (
-                    <div className="absolute inset-0 z-30 flex flex-col items-center justify-center pointer-events-none" style={{ background: "rgba(0,0,0,.25)" }}>
-                      <span className="text-[26px] font-bold hg-ink tabular-nums hg-ov-shadow">{fmtTime(scrub.target)}</span>
-                      <span className="text-[11px] hg-ink-4 mt-1 tabular-nums">/ {fmtTime(duration)}</span>
-                      <div className="mt-4 w-[62%] h-[3px] rounded-full overflow-hidden" style={{ background: "rgba(255,255,255,.25)" }}>
-                        <div className="h-full bg-white" style={{ width: `${scrub.pct}%` }} />
-                      </div>
+                    <div className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 z-30 flex flex-col items-center pointer-events-none">
+                      <span className="text-[34px] font-bold hg-ink tabular-nums hg-ov-shadow">{fmtTime(scrub.target)}</span>
+                      <span className="text-[12px] hg-ink-2 mt-1 tabular-nums">/ {fmtTime(duration)}</span>
                     </div>
                   )}
 
@@ -663,8 +703,33 @@ export default function Feed({media, position, active=true, preparing=false, err
                   {/* 移动端：沉浸全屏控制栏（清屏 clean 模式下隐藏，单击屏幕可呼出/隐藏） */}
                   {!isDesktop && fs && !clean && !controlsLocked && (
                     <>
-                      <div className="absolute right-4 z-40 flex items-center gap-2"
-                        style={{ top: vpLandscape ? 14 : "calc(var(--sat, 0px) + 8px)" }}>
+                      <div className="absolute z-40 flex items-center gap-2"
+                        style={{
+                          top: vpLandscape ? 14 : "calc(var(--sat, 0px) + 8px)",
+                          left: vpLandscape ? "max(16px, env(safe-area-inset-left, 0px))" : 16,
+                        }}>
+                        {/* iOS 强制横屏后右侧控制栏贴着刘海，左上角保留一个退出入口；Android 已有右侧同名按钮。 */}
+                        {platform === "ios" && (
+                          <button onClick={exitFs} aria-label="退出全屏"
+                            className="hg-chip-strong h-9 px-3 rounded-full backdrop-blur-md flex items-center gap-1 text-[12px] font-semibold pressable elev-1">
+                            <IBack size={18} />
+                            <span>退出全屏</span>
+                          </button>
+                        )}
+                        {(canToggleFit || zoomed) && (
+                          <button
+                            type="button"
+                            onClick={zoomed ? resetZoom : toggleVideoFit}
+                            className="hg-chip-strong px-3 h-9 rounded-full backdrop-blur-md text-[11.5px] font-semibold flex items-center gap-1 pressable elev-1">
+                            {zoomed ? resetZoomLabel : fitLabel}
+                          </button>
+                        )}
+                      </div>
+                      <div className="absolute z-40 flex items-center gap-2"
+                        style={{
+                          top: vpLandscape ? 14 : "calc(var(--sat, 0px) + 8px)",
+                          right: vpLandscape ? "max(16px, env(safe-area-inset-right, 0px))" : 16,
+                        }}>
                         <button onClick={lockControls} aria-label="锁定播放控制" title="锁定播放控制" aria-pressed={false}
                           className="hg-chip-strong w-9 h-9 rounded-full backdrop-blur-md flex items-center justify-center pressable elev-1">
                           <ILockF size={17} />
@@ -676,35 +741,19 @@ export default function Feed({media, position, active=true, preparing=false, err
                           <ICompress size={18} />
                         </button>
                       </div>
-                      {zoom.scale > 1.05 && (
-                        <button
-                          onClick={() => setZoom({ scale: 1, x: 0, y: 0, gesturing: false })}
-                          className="hg-chip-strong absolute left-4 z-40 px-3 h-8 rounded-full backdrop-blur-md text-[11.5px] font-semibold flex items-center gap-1 pressable elev-1"
-                          style={{ top: vpLandscape ? 14 : "calc(var(--sat, 0px) + 8px)" }}>
-                          还原缩放 ({zoom.scale.toFixed(1)}x)
+                      <div className="hg-fullscreen-controls absolute z-40 flex items-center gap-3">
+                        <button aria-label={paused || atEnd ? "播放" : "暂停"} onClick={() => videoRef.current?.toggle()}
+                          className="hg-chip shrink-0 w-9 h-9 rounded-full flex items-center justify-center pressable">
+                          {paused || atEnd ? <IPlayF size={18} /> : <IPauseF size={17} />}
                         </button>
-                      )}
-                      <div className="absolute inset-x-0 z-30 px-4" style={{ bottom: vpLandscape ? 46 : "calc(var(--sab, 0px) + 52px)", height: 26 }}>
-                        <div className="relative h-full" style={{ touchAction: "none" }}
+                        <span className="shrink-0 text-[11.5px] font-semibold hg-ink-2 tabular-nums">{fmtTime(time)}</span>
+                        <div className="hg-fullscreen-seek"
                           onPointerDown={onBarDown} onPointerMove={onBarMove} onPointerUp={onBarUp} onPointerCancel={onBarUp}>
-                          <div className={`absolute inset-x-0 bottom-[10px] rounded-full transition-all ${barPct !== null ? "h-[5px]" : "h-[3px]"}`}
+                          <div className="absolute inset-x-0 bottom-[10px] rounded-full h-[3px]"
                             style={{ background: "rgba(255,255,255,.3)" }}>
                             <div className="h-full rounded-full bg-white" style={{ width: `${barProgress * 100}%` }} />
                           </div>
-                          {barPct !== null && (
-                            <div className="absolute left-1/2 -translate-x-1/2 -top-8 px-2.5 py-1 rounded-md hg-chip-strong backdrop-blur-md text-[12px] font-bold tabular-nums whitespace-nowrap">
-                              {fmtTime(barPct * (duration || 0))} / {fmtTime(duration)}
-                            </div>
-                          )}
                         </div>
-                      </div>
-                      <div className="absolute inset-x-0 z-40 flex items-center gap-3 px-4"
-                        style={{ bottom: vpLandscape ? 10 : "calc(var(--sab, 0px) + 10px)" }}>
-                        <button onClick={() => videoRef.current?.toggle()}
-                          className="hg-chip shrink-0 w-9 h-9 rounded-full flex items-center justify-center pressable">
-                          {paused ? <IPlayF size={18} /> : <IPauseF size={17} />}
-                        </button>
-                        <span className="shrink-0 text-[11.5px] font-semibold hg-ink-2 tabular-nums">{fmtTime(time)}</span>
                         <button
                           onClick={() => {
                             if (speedLock) { setSpeedLock(false); return; }
@@ -712,7 +761,7 @@ export default function Feed({media, position, active=true, preparing=false, err
                             const idx = seq.indexOf(rate);
                             setRate(seq[(idx + 1) % seq.length]);
                           }}
-                          className={`ml-auto shrink-0 flex items-center gap-1 px-2.5 h-8 rounded-full text-[12px] font-bold pressable ${effRate !== 1 ? "bg-primary text-on-primary" : "hg-chip hg-ink-2"}`}>
+                          className={`ml-auto landscape:order-last shrink-0 flex items-center gap-1 px-2.5 h-8 rounded-full text-[12px] font-bold pressable ${effRate !== 1 ? "bg-primary text-on-primary" : "hg-chip hg-ink-2"}`}>
                           <IBoltF size={12} />{effRate}x
                         </button>
                         <span className="shrink-0 text-[11.5px] hg-ink-4 tabular-nums">{fmtTime(duration)}</span>
@@ -747,44 +796,30 @@ export default function Feed({media, position, active=true, preparing=false, err
                   style={{ background: "linear-gradient(0deg, rgba(8,11,15,.86) 0, rgba(11,14,20,.18) 26%, transparent 48%)" }} />
               )}
 
-              {/* 竖屏下观看横屏视频：快捷「放大铺满 / 完整显示 / 全屏横屏」与双指缩放复位胶囊 */}
-              {isActive && !fs && !clean && !isDesktop && ((!preview && isLandscapeVideo) || zoom.scale > 1.05) && (
+              {/* 移动端画面适应与双指缩放复位 */}
+              {isActive && !fs && !clean && !isDesktop && (canToggleFit || zoomed) && (
                 <div
                   className="absolute left-1/2 -translate-x-1/2 z-20 flex items-center gap-2"
                   style={{ top: "64%" }}>
-                  {!preview && isLandscapeVideo && (
-                    <>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          if (zoom.scale > 1.05) {
-                            setZoom({ scale: 1, x: 0, y: 0, gesturing: false });
-                            setPortraitFit("contain");
-                          } else {
-                            setPortraitFit((f) => (f === "contain" ? "cover" : "contain"));
-                          }
-                        }}
-                        className="hg-chip-strong backdrop-blur-md px-3 h-7 rounded-full text-[11.5px] font-semibold flex items-center gap-1.5 pressable elev-1">
-                        {zoom.scale > 1.05
-                          ? `还原缩放 (${zoom.scale.toFixed(1)}x)`
-                          : portraitFit === "contain"
-                            ? "放大铺满"
-                            : "完整适应"}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={enterFs}
-                        className="hg-chip-strong backdrop-blur-md px-3 h-7 rounded-full text-[11.5px] font-semibold flex items-center gap-1 pressable elev-1">
-                        <IExpand size={12} />横屏全屏
-                      </button>
-                    </>
-                  )}
-                  {(!isLandscapeVideo || preview) && zoom.scale > 1.05 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (zoomed) {
+                        resetZoom();
+                        if (canFitLandscape) setLandscapeCoverKey(undefined);
+                      } else {
+                        toggleVideoFit();
+                      }
+                    }}
+                    className="hg-chip-strong backdrop-blur-md px-3 h-7 rounded-full text-[11.5px] font-semibold flex items-center gap-1.5 pressable elev-1">
+                    {zoomed ? resetZoomLabel : fitLabel}
+                  </button>
+                  {canFitLandscape && !vpLandscape && (
                     <button
                       type="button"
-                      onClick={() => setZoom({ scale: 1, x: 0, y: 0, gesturing: false })}
+                      onClick={enterFs}
                       className="hg-chip-strong backdrop-blur-md px-3 h-7 rounded-full text-[11.5px] font-semibold flex items-center gap-1 pressable elev-1">
-                      还原缩放 ({zoom.scale.toFixed(1)}x)
+                      <IExpand size={12} />横屏全屏
                     </button>
                   )}
                 </div>
@@ -797,7 +832,7 @@ export default function Feed({media, position, active=true, preparing=false, err
                   {onFavorite&&<button onClick={onFavorite} aria-label={favorite?"取消本地收藏":"本地收藏"} aria-pressed={favorite}><span>{favorite?<IHeartF size={25}/>:<IHeart size={25}/>}</span><small>{favorite?"已收藏":"收藏"}</small></button>}
                   <button aria-label="作品详情" onClick={showDetails}><span className="hg-info-glyph">ⓘ</span><small>详情</small></button>
                 </div>
-                <div className="hg-preview-copy"><h1>{title}</h1><div className="hg-preview-meta"><span>{author}</span>{score!==undefined&&<strong>评分 {score.toFixed(1)}</strong>}</div><button onClick={showDetails} className="hg-preview-synopsis"><span>{description || "发现下一部值得看的故事"}</span><b>展开</b></button></div>
+                <div className="hg-preview-copy"><h1>{title}</h1><div className="hg-preview-meta"><span>{author}</span>{previewBadge}{score!==undefined&&<strong>评分 {score.toFixed(1)}</strong>}</div><button onClick={showDetails} className="hg-preview-synopsis"><span>{description || "发现下一部值得看的故事"}</span><b>展开</b></button></div>
                 <div className="hg-preview-footer"><button className="hg-preview-watch" onClick={showDetails}><IPlayF size={17}/><span>观看完整作品{episodeCount ? ` · 共 ${episodeCount} 集` : ""}</span><IChevR size={20}/></button>
                   <input aria-label="预览进度" type="range" min={0} max={duration||1} step=".1" disabled={!duration} value={Math.min(time,duration||1)} onChange={e=>{videoRef.current?.seek(Number(e.target.value));setTime(Number(e.target.value));}} style={{"--progress":`${barProgress*100}%`} as React.CSSProperties}/>
                 </div>
@@ -806,7 +841,7 @@ export default function Feed({media, position, active=true, preparing=false, err
               {!preview && !clean && !fs && !controlsLocked && (title || onBack) && <header className="hg-watch-heading"
                 onMouseDown={e=>{if(isDesktop&&e.button===0&&!(e.target as HTMLElement).closest("button,input,select,a")){e.preventDefault();const win=getCurrentWindow();void (e.detail===2?win.toggleMaximize():win.startDragging()).catch(()=>{});}}}>
                 {onBack&&<button aria-label="返回" onClick={onBack}><IBack size={22}/></button>}
-                <div className="hg-watch-title"><h1>{title}</h1><p>{episodeLabel ? `${/^第/.test(episodeLabel)?episodeLabel:`第 ${episodeLabel} 集`}${episodeCount?` / 共 ${episodeCount} 集`:""}` : author}{qualityLabel ? ` · ${qualityLabel}` : ""}</p></div>
+                <div className="hg-watch-title"><h1>{title}</h1><p>{episodeLabel ? `${episodeLabel}${episodeCount?` / 共 ${episodeCount} 集`:""}` : author}{qualityLabel ? ` · ${qualityLabel}` : ""}</p></div>
                 {!isDesktop&&<><button aria-label={muted?"取消静音":"静音"} onClick={()=>setMuted(v=>!v)}>{muted?<IVolMute size={23}/>:<IVol size={23}/>}</button>{panels.episodes&&<button aria-label="选集" onClick={()=>setPanel("episodes")}><IList size={24}/></button>}<button aria-label="更多" onClick={()=>setPanel("more")}><IMore size={24}/></button></>}
                 {isDesktop&&store.watching&&<PlaybackWindowActions/>}
               </header>}
